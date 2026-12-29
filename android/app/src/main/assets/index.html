@@ -13,6 +13,9 @@
     h1{margin:0;font-size:30px}
     button{border:0;border-radius:16px;font-weight:800;touch-action:none}
     #jugar{font-size:20px;padding:14px 34px;background:#ffd23f;color:#14314a}
+    #crear,#unir{font-size:16px;padding:11px 20px;background:#fff;color:#14314a}
+    #ip{font-size:16px;width:180px;padding:10px;border:0;border-radius:10px;text-align:center}
+    #estadoLocal{max-width:420px;min-height:1.2em;margin:0;font-size:14px}
     .mandos{position:fixed;bottom:18px;display:flex;gap:10px}
     .mandos button{width:62px;height:62px;font-size:26px;background:#ffffffd0;color:#14314a}
     .mandos button:active{background:#ffd23f}
@@ -44,7 +47,7 @@
   <button id="mudo" aria-label="Sonido">🔊</button>
   <div class="mandos" id="izq"><button data-k="ArrowLeft" aria-label="Izquierda">◀</button><button data-k="ArrowRight" aria-label="Derecha">▶</button></div>
   <div class="mandos" id="der"><button data-k="ArrowDown" aria-label="Reversa">▼</button><button data-k="ArrowUp" aria-label="Acelerar">▲</button></div>
-  <div id="pantalla"><h1 id="titulo">Auto 3D y bloques</h1><p id="texto">El suelo se cae cuando lo tocas. Sobrevive más que los 5 bots, salta los huecos y recoge monedas.</p><button id="jugar">Jugar</button><button id="abrir">🔧 Garaje</button></div>
+  <div id="pantalla"><h1 id="titulo">Auto 3D y bloques</h1><p id="texto">El suelo se cae cuando lo tocas. Sobrevive más que los 5 bots, salta los huecos y recoge monedas.</p><button id="jugar">Jugar solo</button><button id="crear">Crear partida por Wi-Fi</button><input id="ip" inputmode="decimal" placeholder="IP del anfitrión" aria-label="IP del anfitrión"><button id="unir">Unirme a partida</button><p id="estadoLocal"></p><button id="abrir">🔧 Garaje</button></div>
   <div id="garaje" hidden><h2>Garaje</h2><p>Tienes 🪙 <b id="saldo">0</b></p><div id="lista"></div><button id="cerrar">Volver</button><p class="nota"><input id="clave" type="password" inputmode="numeric" placeholder="Clave de admin" aria-label="Clave de administrador"> <button id="admin">Entrar</button> <span id="aviso"></span></p><p class="nota">Premios: 1.º 🪙100 · 2.º 🪙60 · 3.º 🪙30 · cada moneda del mapa 🪙5</p></div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -89,29 +92,122 @@
       $("grande").onclick=()=>{if(document.fullscreenElement||document.webkitFullscreenElement)(document.exitFullscreen||document.webkitExitFullscreen).call(document);else if(requestFull)Promise.resolve(requestFull.call(root)).catch(()=>{})};
       const starts=[[-15,-15],[15,-15],[-15,15],[15,15],[0,15]],coin=new T.Mesh(new T.CylinderGeometry(.6,.6,.18,24),new T.MeshLambertMaterial({color:0xffd23f,emissive:0x553d00}));coin.rotation.x=Math.PI/2;scene.add(coin);
       let state="inicio",points=0,time=0,last=0;const keys={};
-      function mark(){$("puntos").textContent=points;$("rivales").textContent=bots.filter(b=>!b.fall).length}
+      let multiplayer=false,isHost=false,netId=0,netSocket=null,netPlayers=0,remotePoints=0,lastNetSend=0,hostAddress="";
+      const opponent=bots[0];
+      function netStatus(message){$("estadoLocal").textContent=message}
+      function sendNet(message){if(netSocket&&netSocket.readyState===WebSocket.OPEN)netSocket.send(JSON.stringify(message))}
+      function connectLocal(url){
+        if(netSocket)netSocket.close();
+        netStatus("Conectando…");
+        netSocket=new WebSocket(url);
+        netSocket.onopen=()=>netStatus(isHost?"Comparte la IP "+hostAddress+". Esperando a tu amigo…":"Conectado. Esperando al anfitrión…");
+        netSocket.onerror=()=>netStatus("No se pudo conectar. Verifica la IP y que ambos usen la misma Wi-Fi.");
+        netSocket.onclose=()=>{if(multiplayer&&state==="jugando")netStatus("Se perdió la conexión con el otro jugador.")};
+        netSocket.onmessage=event=>{
+          let message;try{message=JSON.parse(event.data)}catch{return}
+          if(message.type==="welcome"){netId=message.id;netPlayers=message.count}
+          if(message.type==="players"){netPlayers=message.count}
+          if(netPlayers>=2&&!multiplayer)startMultiplayer();
+          if(netPlayers<2&&multiplayer)netStatus("Tu amigo se desconectó.");
+          if(message.type==="tile"&&Number.isInteger(message.index))applyTile(message.index);
+          if(message.type==="coin"&&isHost){remotePoints++;placeCoin()}
+          if(message.type==="state"&&multiplayer)applyNetState(message);
+        };
+      }
+      function createLocalGame(){
+        if(!window.Android){netStatus("Esta opción requiere la aplicación Android del juego.");return}
+        if(netSocket){netSocket.close();netSocket=null}
+        Android.stopHost();multiplayer=false;netPlayers=0;remotePoints=0;isHost=false;hostAddress="";
+        const address=Android.startHost();
+        if(address.startsWith("ERROR:")){netStatus(address.slice(7));return}
+        isHost=true;
+        hostAddress=address;
+        netStatus("Comparte esta IP con tu amigo: "+address);
+        connectLocal("ws://127.0.0.1:8765");
+      }
+      function joinLocalGame(){
+        const address=$("ip").value.trim();
+        if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)||address.split(".").some(part=>Number(part)>255)){netStatus("Escribe la IP local que te compartió el anfitrión.");return}
+        if(isHost&&window.Android)Android.stopHost();
+        multiplayer=false;netPlayers=0;remotePoints=0;
+        isHost=false;
+        connectLocal("ws://"+address+":8765");
+      }
+      function startMultiplayer(){
+        if(multiplayer)return;
+        multiplayer=true;remotePoints=0;
+        soundOn();sounds.start();reset();
+        place(player,...(netId===1?[-15,-15]:[15,15]));
+        place(opponent,...(netId===1?[15,15]:[-15,-15]));
+        for(const bot of bots.slice(1))bot.g.visible=false;
+        state="jugando";$("pantalla").hidden=true;
+        $("titulo").textContent="Partida por Wi-Fi";$("jugar").textContent="Jugar solo";
+        netStatus("Conectados: 2");
+      }
+      function startSolo(){
+        if(netSocket){netSocket.close();netSocket=null}
+        if(isHost&&window.Android)Android.stopHost();
+        multiplayer=false;isHost=false;netPlayers=0;
+        for(const bot of bots)bot.g.visible=true;
+        soundOn();sounds.start();reset();state="jugando";$("pantalla").hidden=true;$("jugar").textContent="Jugar solo";
+      }
+      function playerState(){
+        return{x:player.p.x,y:player.p.y,z:player.p.z,dir:player.dir,vel:player.vel,vy:player.vy,fall:player.fall,points};
+      }
+      function applyNetState(message){
+        const remote=message.player;
+        if(!remote)return;
+        opponent.p.set(remote.x,remote.y,remote.z);opponent.dir=remote.dir;opponent.vel=remote.vel;
+        opponent.vy=remote.vy;opponent.fall=remote.fall;opponent.g.visible=!remote.fall||remote.y>-9;
+        opponent.g.rotation.set(0,remote.dir,0);
+        remotePoints=message.points||0;
+        if(!isHost&&Array.isArray(message.tiles)){
+          message.tiles.forEach((value,index)=>{if(index<tiles.length)syncTile(index,value)});
+          if(Array.isArray(message.coinPosition)){coin.position.set(message.coinPosition[0],1,message.coinPosition[1]);coin.visible=message.coinVisible}
+        }
+        mark();
+      }
+      function syncTile(index,value){
+        const tile=tiles[index];if(!tile)return;
+        if(value<0){tile.t=null;tile.v=0;tile.m.visible=true;tile.m.position.set(tile.x,-.5,tile.z);tile.m.rotation.set(0,0,0);tile.m.material.color.set(tile.color)}
+        else{tile.t=value;tile.m.visible=value<2.7;if(value<.7)tile.m.material.color.set(0xe63946)}
+      }
+      function applyTile(index){
+        const tile=tiles[index];if(tile&&tile.t===null){tile.t=0;tile.m.material.color.set(0xe63946)}
+      }
+      function mark(){
+        $("puntos").textContent=points;
+        $("rivales").textContent=multiplayer?(opponent.fall?"0":"1"):bots.filter(b=>!b.fall).length;
+      }
       function place(a,x,z){a.p.set(x,0,z);a.dir=Math.atan2(-x,-z);a.g.rotation.set(0,a.dir,0);a.vel=a.vy=a.wait=a.kx=a.kz=0;a.target=a.dir;a.fall=false;a.g.visible=true}
       function reset(){for(const t of tiles){t.t=null;t.v=0;t.m.visible=true;t.m.position.set(t.x,-.5,t.z);t.m.rotation.set(0,0,0);t.m.material.color.set(t.color)}place(player,0,0);player.dir=0;player.g.rotation.y=0;bots.forEach((b,i)=>place(b,...starts[i]));points=time=0;placeCoin();mark()}
       function placeCoin(){let free=tiles.filter(t=>t.t===null&&Math.hypot(t.x-player.p.x,t.z-player.p.z)>5&&Math.hypot(t.x-player.p.x,t.z-player.p.z)<18);if(!free.length)free=tiles.filter(t=>t.t===null);coin.visible=free.length>0;if(coin.visible){const t=free[Math.random()*free.length|0];coin.position.set(t.x,1,t.z)}}
       function jump(){if(state==="jugando"&&!player.fall&&player.p.y===0){player.vy=9+data.salto*.7;sounds.jump()}}
-      $("jugar").onclick=()=>{soundOn();sounds.start();reset();state="jugando";$("pantalla").hidden=true;$("jugar").textContent="Jugar otra vez"};
+      $("jugar").onclick=startSolo;
+      $("crear").onclick=createLocalGame;$("unir").onclick=joinLocalGame;
       addEventListener("keydown",e=>{if(e.target&&e.target.id==="clave")return;if(e.code==="Space"){e.preventDefault();if(!e.repeat)jump()}if(e.key.startsWith("Arrow")){keys[e.key]=true;e.preventDefault()}});
       addEventListener("keyup",e=>keys[e.key]=false);$("saltar").onpointerdown=e=>{e.preventDefault();jump()};
       for(const b of document.querySelectorAll("[data-k]")){b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);keys[b.dataset.k]=true};b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>keys[b.dataset.k]=false}
       function safe(x,z){const t=tileAt(x,z);return!!t&&(t.t===null||t.t<.25)}
       function think(b,dt){b.wait-=dt;if(b.wait<=0){b.wait=.18+Math.random()*.2+time*.012;let best=-1e9;for(const turn of[0,.5,-.5,1,-1,1.6,-1.6,2.5,-2.5]){const angle=b.dir+turn;let score=Math.random()*1.5-Math.abs(turn)*.6;[2.5,5,8,11].forEach((d,i)=>{if(safe(b.p.x+Math.sin(angle)*d,b.p.z+Math.cos(angle)*d))score+=4-i});if(score>best){best=score;b.target=angle}}}const diff=Math.atan2(Math.sin(b.target-b.dir),Math.cos(b.target-b.dir));b.dir+=Math.max(-2.8*dt,Math.min(2.8*dt,diff));b.vel+=(7-b.vel)*Math.min(1,2*dt);const sx=Math.sin(b.dir),sz=Math.cos(b.dir);if(b.p.y===0&&!tileAt(b.p.x+sx*2,b.p.z+sz*2)&&tileAt(b.p.x+sx*5,b.p.z+sz*5))b.vy=9}
       function noSupport(a){const s=Math.sin(a.dir),c=Math.cos(a.dir);return[[0,0],[1.1,.65],[1.1,-.65],[-1.1,.65],[-1.1,-.65]].every(([f,d])=>{const t=tileAt(a.p.x+s*f+c*d,a.p.z+c*f-s*d);return!t||t.t>=.7})}
-      function move(a,dt){const p=a.p;p.x+=Math.sin(a.dir)*a.vel*(a.fall?.5:1)*dt;p.z+=Math.cos(a.dir)*a.vel*(a.fall?.5:1)*dt;a.g.rotation.y=a.dir;p.x+=a.kx*dt;p.z+=a.kz*dt;a.kx*=Math.pow(.03,dt);a.kz*=Math.pow(.03,dt);if(a.fall){a.vy-=18*dt;p.y+=a.vy*dt;a.g.rotation.x+=1.5*dt;a.g.rotation.z+=2*dt;if(p.y<-9)a.g.visible=false;return}if(p.y>0||a.vy>0){a.vy-=22*dt;p.y+=a.vy*dt;if(p.y>0)return;p.y=0;a.vy=0}const t=tileAt(p.x,p.z);if(t&&t.t===null&&(Math.abs(a.vel)>.3||time>2.5)){t.t=0;t.m.material.color.set(0xe63946);if(a===player)sounds.tile()}if(noSupport(a)){a.fall=true;a.vy=3;mark()}}
+      function move(a,dt){const p=a.p;p.x+=Math.sin(a.dir)*a.vel*(a.fall?.5:1)*dt;p.z+=Math.cos(a.dir)*a.vel*(a.fall?.5:1)*dt;a.g.rotation.y=a.dir;p.x+=a.kx*dt;p.z+=a.kz*dt;a.kx*=Math.pow(.03,dt);a.kz*=Math.pow(.03,dt);if(a.fall){a.vy-=18*dt;p.y+=a.vy*dt;a.g.rotation.x+=1.5*dt;a.g.rotation.z+=2*dt;if(p.y<-9)a.g.visible=false;return}if(p.y>0||a.vy>0){a.vy-=22*dt;p.y+=a.vy*dt;if(p.y>0)return;p.y=0;a.vy=0}const t=tileAt(p.x,p.z);if(t&&t.t===null&&(Math.abs(a.vel)>.3||time>2.5)){t.t=0;t.m.material.color.set(0xe63946);if(a===player){sounds.tile();if(multiplayer)sendNet({type:"tile",index:tiles.indexOf(t)})}}if(noSupport(a)){a.fall=true;a.vy=3;mark()}}
       function collide(){const cars=[player,...bots].filter(a=>!a.fall);cars.forEach((a,i)=>cars.slice(i+1).forEach(b=>{let dx=b.p.x-a.p.x,dz=b.p.z-a.p.z,d=Math.hypot(dx,dz);if(d>=1.9||Math.abs(a.p.y-b.p.y)>1.2)return;if(d<.01){dx=1;dz=0;d=1}const carData=CARS[data.auto]||CARS.rojo;if(a===player&&carData.bomb){b.fall=true;b.g.visible=false;mark();return}const nx=dx/d,nz=dz/d,gap=(1.9-d)/2;a.p.x-=nx*gap;a.p.z-=nz*gap;b.p.x+=nx*gap;b.p.z+=nz*gap;const va=a.vel*(Math.sin(a.dir)*nx+Math.cos(a.dir)*nz),vb=b.vel*(Math.sin(b.dir)*nx+Math.cos(b.dir)*nz),hit=Math.max(0,va-vb);if(hit>0){const force=3+hit*.8,mult=carData.push+data.fuerza*.25;a.kx=-nx*force*.6;a.kz=-nz*force*.6;b.kx=nx*force*mult;b.kz=nz*force*mult;a.vel*=.5;b.vel*=.5}}))}
-      function finish(title){state="fin";const placeNo=1+bots.filter(b=>!b.fall).length,prize=[100,60,30][placeNo-1]||0,total=prize+points*5;data.saldo+=total;save();(placeNo===1?sounds.win:sounds.lose)();$("titulo").textContent=(["🥇 ","🥈 ","🥉 "][placeNo-1]||"")+title;$("texto").textContent=`Puesto ${placeNo}.º · Premio 🪙${prize} + mapa 🪙${points*5} = 🪙${total}`;setTimeout(()=>{if(state==="fin")$("pantalla").hidden=false},900)}
-      function step(dt){coin.rotation.z+=dt*3;if(engineGain){engine.frequency.setTargetAtTime(45+Math.abs(player.vel)*11,audio.currentTime,.08);engineGain.gain.setTargetAtTime(state==="jugando"&&!player.fall?.05+Math.abs(player.vel)*.006:0,audio.currentTime,.1)}const pos=sea.geometry.attributes.position,elapsed=last/1000;for(let n=0;n<pos.count;n++)pos.setZ(n,Math.sin(pos.getX(n)*.4+elapsed*1.6)*.35+Math.cos(pos.getY(n)*.3+elapsed)*.35);pos.needsUpdate=true;
+      function finish(title){state="fin";const placeNo=multiplayer?(player.fall?2:1):1+bots.filter(b=>!b.fall).length,prize=multiplayer?(placeNo===1?100:0):[100,60,30][placeNo-1]||0,total=prize+points*5;data.saldo+=total;save();(placeNo===1?sounds.win:sounds.lose)();$("titulo").textContent=(["🥇 ","🥈 ","🥉 "][placeNo-1]||"")+title;$("texto").textContent=`Puesto ${placeNo}.º · Premio 🪙${prize} + mapa 🪙${points*5} = 🪙${total}`;setTimeout(()=>{if(state==="fin")$("pantalla").hidden=false},900)}
+      function step(dt,now){coin.rotation.z+=dt*3;if(engineGain){engine.frequency.setTargetAtTime(45+Math.abs(player.vel)*11,audio.currentTime,.08);engineGain.gain.setTargetAtTime(state==="jugando"&&!player.fall?.05+Math.abs(player.vel)*.006:0,audio.currentTime,.1)}const pos=sea.geometry.attributes.position,elapsed=last/1000;for(let n=0;n<pos.count;n++)pos.setZ(n,Math.sin(pos.getX(n)*.4+elapsed*1.6)*.35+Math.cos(pos.getY(n)*.3+elapsed)*.35);pos.needsUpdate=true;
         for(const t of tiles){if(t.t===null)continue;t.t+=dt;if(t.t>=2.7){t.t=null;t.v=0;t.m.visible=true;t.m.position.set(t.x,-.5,t.z);t.m.rotation.set(0,0,0);t.m.material.color.set(t.color);continue}if(t.t<.7)t.m.position.x=t.x+Math.sin(t.t*60)*.06;else{t.v+=18*dt;t.m.position.y-=t.v*dt;t.m.rotation.x+=dt;if(t.m.position.y<-9)t.m.visible=false}}
         if(state!=="inicio")time+=dt;if(state==="jugando"&&!player.fall){const gas=(keys.ArrowUp?1:0)-(keys.ArrowDown?1:0);player.vel+=gas*16*(1+data.motor*.1)*dt;player.vel*=Math.pow(gas?.55:.12,dt);player.vel=Math.max(-5,Math.min((CARS[data.auto]||CARS.rojo).speed+data.motor,player.vel));const turn=(keys.ArrowLeft?1:0)-(keys.ArrowRight?1:0);player.dir+=turn*2.6*dt*Math.max(-1,Math.min(1,player.vel/4))}
-        if(state!=="inicio"){move(player,dt);for(const b of bots){if(!b.fall)think(b,dt);move(b,dt)}collide()}
-        if(state==="jugando"){if(!player.fall&&coin.visible&&Math.hypot(player.p.x-coin.position.x,player.p.z-coin.position.z)<1.5&&player.p.y<2){points++;sounds.coin();placeCoin();mark()}if(player.fall)finish("¡Al agua!");else if(bots.every(b=>b.fall))finish("¡Ganaste! 🏆")}
+        if(state!=="inicio"){move(player,dt);if(!multiplayer){for(const b of bots){if(!b.fall)think(b,dt);move(b,dt)}collide()}}
+        if(state==="jugando"){if(!player.fall&&coin.visible&&Math.hypot(player.p.x-coin.position.x,player.p.z-coin.position.z)<1.5&&player.p.y<2){points++;sounds.coin();if(multiplayer&&!isHost){coin.visible=false;sendNet({type:"coin"})}else placeCoin();mark()}if(player.fall)finish("¡Al agua!");else if(multiplayer&&opponent.fall)finish("¡Ganaste! 🏆");else if(!multiplayer&&bots.every(b=>b.fall))finish("¡Ganaste! 🏆")}
+        if(multiplayer&&netSocket&&netSocket.readyState===WebSocket.OPEN&&now-lastNetSend>100){
+          lastNetSend=now;
+          const message={type:"state",player:playerState(),points};
+          if(isHost){message.tiles=tiles.map(tile=>tile.t===null?-1:tile.t);message.coinPosition=[coin.position.x,coin.position.z];message.coinVisible=coin.visible}
+          sendNet(message);
+        }
         const d=camera.aspect<1?11:7,target=new T.Vector3(player.p.x-Math.sin(player.dir)*d,camera.aspect<1?7:5.5,player.p.z-Math.cos(player.dir)*d);camera.position.lerp(target,1-Math.pow(.01,dt));camera.lookAt(player.p.x,Math.max(0,player.p.y),player.p.z)}
       camera.position.set(0,7,-11);
-      function loop(now){const dt=Math.min(.033,(now-last)/1000||0);last=now;const portrait=matchMedia("(orientation:portrait) and (pointer:coarse)").matches;if(portrait){for(const k in keys)keys[k]=false;if(engineGain)engineGain.gain.value=0}else step(dt);renderer.render(scene,camera);requestAnimationFrame(loop)}
+      function loop(now){const dt=Math.min(.033,(now-last)/1000||0);last=now;const portrait=matchMedia("(orientation:portrait) and (pointer:coarse)").matches;if(portrait){for(const k in keys)keys[k]=false;if(engineGain)engineGain.gain.value=0}else step(dt,now);renderer.render(scene,camera);requestAnimationFrame(loop)}
       reset();requestAnimationFrame(loop)
     }
   </script>
